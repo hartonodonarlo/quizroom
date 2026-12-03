@@ -6,7 +6,6 @@
 <title>QuizRoom · Host</title>
 <link rel="stylesheet" href="style.css">
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="common.js"></script>
 <style>
   .page { max-width: 1100px; margin: 0 auto; padding: 28px 24px 60px; }
@@ -42,7 +41,7 @@
   .qr-box svg { width: 100%; height: 100%; }
   .qr-box .fallback { color: #222; text-align: center; font-weight: 700; word-break: break-all; }
   .join-url { font-size: 1.15rem; font-weight: 700; word-break: break-all; }
-  .big-pin { font-size: clamp(3rem, 8vw, 6rem); font-weight: 900; letter-spacing: .08em; line-height: 1; margin: .1em 0 .3em; }
+  .big-pin { font-size: clamp(2.6rem, 6vw, 4.6rem); font-weight: 900; letter-spacing: -.01em; line-height: 1; margin: 0 0 .3em; }
   .players { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; max-height: 32vh; overflow: auto; }
   .player-chip { background: var(--card); border: 1px solid var(--line); padding: 8px 14px; border-radius: 999px; font-weight: 700; }
   .player-chip.off { opacity: .45; }
@@ -98,7 +97,7 @@
     </div>
   </header>
   <h2>Your quizzes</h2>
-  <p class="muted">Pick a quiz and press <b>Host live</b>. Players join by scanning the QR code with their phone.
+  <p class="muted">Pick a quiz and press <b>Host live</b>. Players join by scanning the QR code with their phone, on Wi-Fi or mobile data.
     Quizzes are saved in this browser; use <b>Export</b> to back them up or move them to another computer.</p>
   <div id="quizList" class="quiz-list"></div>
 </div>
@@ -289,82 +288,103 @@ $('#saveQuiz').onclick = () => {
 
 /* =====================================================================
    Game engine — this browser tab is the game server.
-   Players connect peer-to-peer (WebRTC via PeerJS).
+   Phones talk to it through free public relays (see common.js);
+   every message is encrypted with the room key from the QR code.
    ===================================================================== */
 const GAME_KEY = 'quizroom-game';
-let G = null;            // serializable game state
-let peer = null, timer = null, qrSvg = '', roomReady = false;
-const conns = new Map(); // pid -> DataConnection
+let G = null;            // serializable game state (includes the room key)
+let brokers = [], timer = null, qrSvg = '', roomReady = false, cryptoKey = null, MqttLib = null, startSeq = 0;
+const conns = new Map(); // pid -> { cid, b }  (which phone + which relay it talks through)
 
 const newPin = () => String(Math.floor(Math.random() * 1e6)).padStart(6, '0');
-const joinUrl = pin => new URL('play.html?pin=' + pin, location.href).href;
+const joinUrl = () => new URL('play.html?room=' + G.pin, location.href).href + '#' + G.key;
 const question = () => G.quiz.questions[G.qIndex];
 const ranking = () => Object.entries(G.players)
   .sort((a, b) => b[1].score - a[1].score || a[1].joined - b[1].joined)
   .map(([id, p], i) => ({ id, name: p.name, score: p.score, streak: p.streak, rank: i + 1 }));
 
 function hostNewGame(quiz) {
-  G = { pin: newPin(), quiz: JSON.parse(JSON.stringify(quiz)), players: {}, state: 'lobby',
+  G = { pin: newPin(), key: Box.newKey(), quiz: JSON.parse(JSON.stringify(quiz)), players: {}, state: 'lobby',
         qIndex: -1, qStart: 0, deadline: 0, answers: {}, prevRanks: {} };
-  startHosting(false);
+  startHosting();
 }
 
-function startHosting(resuming, attempt = 0) {
+async function startHosting() {
+  const seq = ++startSeq;
   show('game'); qrSvg = ''; roomReady = false;
   setNet('Connecting…', '');
-  if (!resuming || attempt === 0) $('#stageMain').innerHTML = '<div class="connecting"><h2>Opening game room…</h2></div>';
-  if (peer) peer.destroy();
-  peer = new Peer(PEER_PREFIX + G.pin, PEER_OPTS);
-  peer.on('open', () => { roomReady = true; setNet('● Live', 'ok'); broadcast(); armTimer(); });
-  peer.on('connection', onConnection);
-  peer.on('disconnected', () => { setNet('Reconnecting…', 'bad'); setTimeout(() => peer && !peer.destroyed && peer.reconnect(), 1500); });
-  peer.on('error', err => {
-    if (err.type === 'unavailable-id') {
-      if (!resuming) { G.pin = newPin(); return startHosting(false); }
-      // after a page reload the old ID may still be held for a few seconds
-      if (attempt < 15) return setTimeout(() => startHosting(true, attempt + 1), 2000);
-      toast('Could not reclaim this game. Start a new one.');
-      return endHosting();
-    }
-    if (err.type === 'peer-unavailable') return;
-    console.warn(err);
-    if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(err.type)) setNet('Connection problem', 'bad');
-    else toast('Connection error: ' + err.type);
-  });
+  $('#stageMain').innerHTML = '<div class="connecting"><h2>Opening game room…</h2></div>';
+  $('#controls').innerHTML = '';
+  try { MqttLib = MqttLib || await loadMqtt(); }
+  catch (e) { setNet('Offline', 'bad'); toast(e.message); return setTimeout(() => seq === startSeq && G && startHosting(), 5000); }
+  if (seq !== startSeq || !G) return;
+  cryptoKey = await Box.key(G.key);
+  stopBrokers();
+  const room = G.pin;
+  for (const url of BROKERS) {
+    const client = MqttLib.connect(url, { clientId: 'qrh_' + uid().slice(0, 12), clean: true, reconnectPeriod: 4000, connectTimeout: 10000, keepalive: 30 });
+    const b = { url, client };
+    brokers.push(b);
+    client.on('connect', () => {
+      client.subscribe(T.host(room), { qos: 0 });
+      publish(b, T.room(room), { t: 'host-up' });   // phones re-announce themselves
+      if (!roomReady) { roomReady = true; broadcast(); armTimer(); }
+      netStatus();
+    });
+    client.on('message', async (topic, payload) => {
+      if (!G || topic !== T.host(room)) return;
+      const msg = await Box.open(cryptoKey, payload.toString());
+      if (!msg || typeof msg !== 'object' || !ID_RE.test(String(msg.cid || ''))) return;
+      try { handle(b, msg); } catch (e) { reply(b, msg.cid, { t: 'error', msg: e.message }); }
+    });
+    for (const ev of ['close', 'offline', 'error', 'reconnect']) client.on(ev, netStatus);
+  }
+}
+function stopBrokers() { for (const b of brokers.splice(0)) { try { b.client.end(true); } catch {} } }
+function netStatus() {
+  const up = brokers.filter(b => b.client.connected).length;
+  if (up) setNet(up === brokers.length ? '● Live' : `● Live (${up}/${brokers.length} relays)`, 'ok');
+  else setNet('Reconnecting…', 'bad');
 }
 function setNet(text, cls) { const n = $('#net'); n.textContent = text; n.className = 'net ' + cls; }
-
-function onConnection(conn) {
-  conn.on('data', msg => { try { handle(conn, msg); } catch (e) { conn.send({ t: 'error', msg: e.message }); } });
-  conn.on('close', () => { if (conn.pid && conns.get(conn.pid) === conn) { conns.delete(conn.pid); renderHost(); } });
+async function publish(b, topic, obj) {
+  if (!b || !b.client.connected || !cryptoKey) return;
+  b.client.publish(topic, await Box.seal(cryptoKey, obj), { qos: 0 });
 }
+function reply(b, cid, obj) { if (G) publish(b, T.phone(G.pin, cid), obj); }
 
-function handle(conn, msg) {
-  if (!msg || typeof msg !== 'object') return;
-  if (msg.t === 'hello') return conn.send({ t: 'info', title: G.quiz.title, state: G.state });
+function handle(b, msg) {
+  const cid = msg.cid;
+  if (msg.t === 'hello') return reply(b, cid, { t: 'info', title: G.quiz.title, state: G.state });
   if (msg.t === 'join') {
     if (msg.pid) {
-      if (!G.players[msg.pid]) return conn.send({ t: 'error', code: 'unknown' });
-      attach(conn, msg.pid);
+      if (!G.players[msg.pid]) return reply(b, cid, { t: 'error', code: 'unknown' });
+      attach(msg.pid, cid, b);
       return sendPlayer(msg.pid);
     }
     const name = String(msg.name || '').replace(/\s+/g, ' ').trim().slice(0, 20);
     if (!name) throw new Error('Enter a nickname');
-    if (Object.values(G.players).some(p => p.name.toLowerCase() === name.toLowerCase())) throw new Error('That nickname is taken');
+    const same = Object.entries(G.players).find(([, p]) => p.name.toLowerCase() === name.toLowerCase());
+    if (same) {
+      // a phone re-sending its own join (slow network) gets its place back
+      const c = conns.get(same[0]);
+      if (c && c.cid === cid) { attach(same[0], cid, b); reply(b, cid, { t: 'joined', pid: same[0] }); return sendPlayer(same[0]); }
+      throw new Error('That nickname is taken');
+    }
     if (Object.keys(G.players).length >= 300) throw new Error('Game is full');
     const pid = uid();
     G.players[pid] = { name, score: 0, streak: 0, joined: Date.now() };
-    attach(conn, pid);
-    conn.send({ t: 'joined', pid });
+    attach(pid, cid, b);
+    reply(b, cid, { t: 'joined', pid });
     return broadcast();
   }
-  if (msg.t === 'answer') return answer(conn.pid, msg.choice);
+  if (msg.t === 'answer') {
+    if (!G.players[msg.pid]) return reply(b, cid, { t: 'error', code: 'unknown' });
+    attach(msg.pid, cid, b);
+    return answer(msg.pid, msg.choice);
+  }
 }
-function attach(conn, pid) {
-  const old = conns.get(pid);
-  if (old && old !== conn) old.close();
-  conn.pid = pid; conns.set(pid, conn); renderHost();
-}
+function attach(pid, cid, b) { conns.set(pid, { cid, b }); }
 
 function answer(pid, choice) {
   if (!pid || !G.players[pid]) throw new Error('Not in this game');
@@ -426,17 +446,18 @@ function playerView(pid) {
   }
   return v;
 }
-function sendPlayer(pid) { const c = conns.get(pid); if (c && c.open) c.send(playerView(pid)); }
+function sendPlayer(pid) { const c = conns.get(pid); if (c) reply(c.b, c.cid, playerView(pid)); }
 function broadcast() {
   sessionStorage.setItem(GAME_KEY, JSON.stringify(G));
   for (const pid of conns.keys()) sendPlayer(pid);
   renderHost();
 }
 function endHosting() {
-  clearTimeout(timer); sessionStorage.removeItem(GAME_KEY);
-  for (const c of conns.values()) c.close();
-  conns.clear(); if (peer) { peer.destroy(); peer = null; }
-  G = null; loadLibrary();
+  clearTimeout(timer); startSeq++;
+  if (G) for (const b of brokers) publish(b, T.room(G.pin), { t: 'closed' });
+  sessionStorage.removeItem(GAME_KEY);
+  setTimeout(stopBrokers, 300);
+  conns.clear(); G = null; roomReady = false; loadLibrary();
 }
 
 /* =====================================================================
@@ -486,18 +507,17 @@ function renderHost() {
   const main = $('#stageMain');
 
   if (G.state === 'lobby') {
-    const url = joinUrl(G.pin);
+    const url = joinUrl();
     if (!qrSvg) qrSvg = makeQr(url);
     const players = Object.entries(G.players).sort((a, b) => a[1].joined - b[1].joined);
     main.innerHTML = `<div class="lobby">
       <div class="qr-box">${qrSvg}</div>
       <div>
-        <div class="muted" style="font-weight:700">Scan to join, or go to</div>
-        <div class="join-url">${esc(url.replace(/\?.*/, ''))}</div>
-        <div class="muted" style="font-weight:700;margin-top:14px">Game PIN</div>
-        <div class="big-pin">${G.pin}</div>
+        <div class="big-pin">Scan to join</div>
+        <div class="muted" style="font-weight:700">Point your phone camera at the QR code. Works on Wi-Fi or mobile data.</div>
+        <div class="muted" style="margin:6px 0 18px">Room ${G.pin}</div>
         <h2>${nPlayers} player${nPlayers === 1 ? '' : 's'} joined</h2>
-        <div class="players">${players.length ? players.map(([id, p]) => `<span class="player-chip ${conns.has(id) ? '' : 'off'}">${esc(p.name)}</span>`).join('') : '<span class="muted">Waiting for players…</span>'}</div>
+        <div class="players">${players.length ? players.map(([id, p]) => `<span class="player-chip pop">${esc(p.name)}</span>`).join('') : '<span class="muted">Waiting for players…</span>'}</div>
       </div></div>`;
     controls([['Cancel', 'home', 'ghost'], ['Start quiz ▶', 'start']]);
     $('#controls [data-a=start]').disabled = !nPlayers;
@@ -553,7 +573,7 @@ window.addEventListener('beforeunload', e => {
 
 /* boot: resume a game after an accidental reload */
 try { G = JSON.parse(sessionStorage.getItem(GAME_KEY)); } catch { G = null; }
-if (G) startHosting(true); else loadLibrary();
+if (G && G.key) startHosting(); else { G = null; loadLibrary(); }
 </script>
 </body>
 </html>

@@ -6,7 +6,6 @@
 <meta name="theme-color" content="#15122b">
 <title>QuizRoom · Play</title>
 <link rel="stylesheet" href="style.css">
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="common.js"></script>
 <style>
   body { min-height: 100dvh; }
@@ -50,41 +49,32 @@
 </div>
 
 <script>
-let pin = (new URLSearchParams(location.search).get('pin') || '').replace(/\D/g, '').slice(0, 6);
-let peer = null, conn = null, pid = null, state = null, tick = null, deadline = 0;
-let phase = 'pin';          // pin | connecting | name | live
-let gameTitle = '', retryTimer = null, openTimer = null, sending = false;
-
+const params = new URLSearchParams(location.search);
+const room = (params.get('room') || '').replace(/\D/g, '').slice(0, 6);
+const roomKey = location.hash.slice(1);
 const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } },
                 set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
                 del: k => { try { localStorage.removeItem(k); } catch {} } };
+let cid = store.get('qr-cid');
+if (!ID_RE.test(cid || '')) { cid = uid(); store.set('qr-cid', cid); }
+let pid = store.get('qr-pid-' + room);
+let MqttLib = null, cryptoKey = null, client = null, candidates = [];
+let state = null, tick = null, deadline = 0, sending = false;
+let phase = 'connecting';  // connecting | name | live | ended | closed
+let gameTitle = '', pendingName = null, lastMsg = 0, waitTimer = null, waits = 0, deadTimer = null;
+
 const ordinal = n => n + (['th','st','nd','rd'][(n % 100 - 20) % 10] || ['th','st','nd','rd'][n % 100] || 'th');
 const view = () => $('#view');
-const banner = on => $('#banner').classList.toggle('hidden', !on);
+const banner = (on, text) => { const b = $('#banner'); b.classList.toggle('hidden', !on); if (text) b.innerHTML = text; };
 
 /* ---------------- screens ---------------- */
-function pinScreen(err = '') {
-  phase = 'pin'; banner(false); closeConn();
+function messageScreen(emoji, title, body) {
   $('#scoreChip').classList.add('hidden');
   view().className = 'center';
-  view().innerHTML = `<h2>Join a game</h2>
-    <form class="form" id="pinForm">
-      <input id="pinIn" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="Game PIN" value="${esc(pin)}">
-      <button>Enter</button><div class="error">${esc(err)}</div>
-    </form>`;
-  $('#pinForm').onsubmit = e => {
-    e.preventDefault();
-    pin = $('#pinIn').value.replace(/\D/g, '');
-    if (pin.length !== 6) return pinScreen('The PIN has 6 digits');
-    history.replaceState(null, '', '?pin=' + pin);
-    pid = store.get('qr-pid-' + pin);
-    connect();
-  };
+  view().innerHTML = `<div class="emoji">${emoji}</div><h2>${title}</h2><p class="muted">${body}</p>`;
 }
-function connectingScreen() {
-  view().className = 'center';
-  view().innerHTML = `<div class="emoji">📡</div><h2>Finding game ${esc(pin)}<span class="dots"></span></h2>`;
-}
+const connectingScreen = (slow) => messageScreen('📡', 'Finding the game<span class="dots"></span>',
+  slow ? "Still looking. Make sure the host screen is open, then wait a moment: this keeps trying." : '');
 function nameScreen(err = '') {
   phase = 'name';
   view().className = 'center';
@@ -99,64 +89,98 @@ function nameScreen(err = '') {
     if (!name) return ($('#nameErr').textContent = 'Enter a nickname');
     store.set('qr-name', name);
     $('#nameBtn').disabled = true;
-    send({ t: 'join', name });
+    pendingName = name;
+    announce();
   };
 }
 
 /* ---------------- networking ---------------- */
-function send(msg) { if (conn && conn.open) conn.send(msg); else scheduleRetry(); }
-function closeConn() { clearTimeout(retryTimer); clearTimeout(openTimer); if (conn) { conn.removeAllListeners(); conn.close(); conn = null; } }
+async function start() {
+  if (room.length !== 6 || !KEY_RE.test(roomKey)) {
+    return messageScreen('📷', 'Scan to join', "Point your phone camera at the QR code on the host's screen.");
+  }
+  connectingScreen(false);
+  try { MqttLib = await loadMqtt(); }
+  catch (e) { return messageScreen('⚠️', "Can't connect", esc(e.message) + ' <a href="" style="color:inherit">Try again</a>'); }
+  cryptoKey = await Box.key(roomKey);
+  connectRelays();
+  setInterval(() => {   // keep-alive: if the host has been quiet for a while, say hello again
+    if (client && client.connected && (phase === 'live' || phase === 'connecting') && Date.now() - lastMsg > 40000) announce();
+  }, 15000);
+}
 
-function connect() {
-  closeConn();
-  if (phase !== 'live') { phase = 'connecting'; connectingScreen(); }
-  if (!peer || peer.destroyed) {
-    peer = new Peer(PEER_OPTS);
-    peer.on('open', openConn);
-    peer.on('disconnected', () => setTimeout(() => peer && !peer.destroyed && peer.reconnect(), 1000));
-    peer.on('error', err => {
-      if (err.type === 'peer-unavailable') {
-        // host is gone (or reloading). Players already in a game keep retrying.
-        if (pid) return scheduleRetry();
-        return pinScreen('No game found with that PIN');
-      }
-      console.warn(err);
-      scheduleRetry();
+// Try every relay at once and keep the first one that connects.
+function connectRelays() {
+  for (const c of candidates) { try { c.end(true); } catch {} }
+  client = null;
+  candidates = BROKERS.map(url => {
+    const c = MqttLib.connect(url, { clientId: 'qrp_' + uid().slice(0, 12), clean: true, reconnectPeriod: 3000, connectTimeout: 10000, keepalive: 30 });
+    c.on('connect', () => {
+      if (client && client !== c) return c.end(true);
+      if (!client) { client = c; candidates.filter(o => o !== c).forEach(o => { try { o.end(true); } catch {} }); }
+      clearTimeout(deadTimer);
+      c.subscribe([T.phone(room, cid), T.room(room)], { qos: 0 });
+      if (phase === 'live') banner(false);
+      announce();
     });
-  } else if (peer.open) openConn();
-}
-function openConn() {
-  closeConn();
-  conn = peer.connect(PEER_PREFIX + pin, { reliable: true });
-  openTimer = setTimeout(() => { if (!conn || !conn.open) scheduleRetry(); }, 12000);
-  conn.on('open', () => {
-    clearTimeout(openTimer); banner(false);
-    send(pid ? { t: 'join', pid } : { t: 'hello' });
+    c.on('message', onRaw);
+    c.on('offline', () => {
+      if (c !== client) return;
+      if (phase === 'live') banner(true, 'Reconnecting<span class="dots"></span>');
+      // relay down for a while: start over and pick whichever relay works now
+      clearTimeout(deadTimer);
+      deadTimer = setTimeout(() => { if (!c.connected) connectRelays(); }, 12000);
+    });
+    return c;
   });
-  conn.on('data', onMessage);
-  conn.on('close', () => scheduleRetry());
-  conn.on('error', () => scheduleRetry());
 }
-let retries = 0;
-function scheduleRetry() {
-  if (phase === 'pin' || (state && state.state === 'ended')) return;
-  clearTimeout(retryTimer);
-  if (phase === 'live') banner(true);
-  if (++retries > 40) return pinScreen("Lost connection to the game. Check the PIN and try again.");
-  if (phase === 'connecting' && !pid && retries > 3) return pinScreen("Couldn't reach the game. Check the PIN, or try another network.");
-  retryTimer = setTimeout(() => { if (!peer || peer.destroyed) connect(); else if (peer.open) openConn(); else peer.reconnect(); }, 2000);
+
+async function send(obj) {
+  if (!client || !client.connected) return;
+  client.publish(T.host(room), await Box.seal(cryptoKey, { ...obj, cid }), { qos: 0 });
+}
+// Tell the host who we are; repeat until it answers.
+function announce() {
+  clearTimeout(waitTimer);
+  if (phase === 'ended' || phase === 'closed') return;
+  const sentAt = Date.now();
+  if (pid) send({ t: 'join', pid });
+  else if (pendingName) send({ t: 'join', name: pendingName });
+  else send({ t: 'hello' });
+  waitTimer = setTimeout(() => {
+    if (lastMsg >= sentAt) return;
+    waits++;
+    if (phase === 'connecting' && waits >= 2) connectingScreen(true);
+    if (phase === 'live') banner(true, 'Waiting for the host screen<span class="dots"></span>');
+    announce();
+  }, 5000);
+}
+
+async function onRaw(topic, payload) {
+  const msg = await Box.open(cryptoKey, payload.toString());
+  if (!msg || typeof msg !== 'object') return;
+  if (topic === T.room(room)) {
+    if (msg.t === 'host-up') announce();
+    if (msg.t === 'closed' && phase !== 'ended') {
+      phase = 'closed'; clearTimeout(waitTimer); banner(false);
+      messageScreen('👋', 'The host closed this game', 'Thanks for playing!');
+    }
+    return;
+  }
+  lastMsg = Date.now(); waits = 0;
+  if (phase === 'live') banner(false);
+  onMessage(msg);
 }
 
 function onMessage(msg) {
-  retries = 0;
-  if (msg.t === 'info') { gameTitle = msg.title; if (phase !== 'live') nameScreen(); return; }
-  if (msg.t === 'joined') { pid = msg.pid; store.set('qr-pid-' + pin, pid); return; }
+  if (msg.t === 'info') { gameTitle = msg.title; if (phase === 'connecting') nameScreen(); return; }
+  if (msg.t === 'joined') { pid = msg.pid; pendingName = null; store.set('qr-pid-' + room, pid); return; }
   if (msg.t === 'error') {
-    if (msg.code === 'unknown') { pid = null; store.del('qr-pid-' + pin); phase = 'connecting'; return send({ t: 'hello' }); }
-    if (phase === 'name') { nameScreen(msg.msg); return; }
+    if (msg.code === 'unknown') { pid = null; store.del('qr-pid-' + room); phase = 'connecting'; return announce(); }
+    if (phase === 'name') { pendingName = null; nameScreen(msg.msg); return; }
     return toast(msg.msg);
   }
-  if (msg.t === 'state') { phase = 'live'; render(msg); }
+  if (msg.t === 'state' && pid) { if (phase !== 'ended') phase = 'live'; render(msg); }
 }
 
 function answer(choice) {
@@ -164,7 +188,7 @@ function answer(choice) {
   sending = true;
   document.querySelectorAll('.ans').forEach((b, j) => { b.disabled = true; b.classList.toggle('chosen', j === choice); b.classList.toggle('faded', j !== choice); });
   if (navigator.vibrate) navigator.vibrate(30);
-  send({ t: 'answer', choice });
+  send({ t: 'answer', pid, choice });
   setTimeout(() => sending = false, 800);
 }
 
@@ -220,13 +244,14 @@ function render(v) {
       <div class="rank-big">${ordinal(v.rank)}</div>
       <div class="muted">of ${v.players} players · ${v.score.toLocaleString()} pts</div>
       <p class="muted">Thanks for playing, ${esc(v.name)}!</p>`;
-    store.del('qr-pid-' + pin);
+    phase = 'ended'; clearTimeout(waitTimer);
+    store.del('qr-pid-' + room);
     banner(false);
   }
 }
 
 /* ---------------- boot ---------------- */
-if (pin.length === 6) { pid = store.get('qr-pid-' + pin); connect(); } else pinScreen();
+start();
 </script>
 </body>
 </html>
