@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#15122b">
+<title>QuizRoom · Play</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="common.js"></script>
+<style>
+  body { min-height: 100dvh; }
+  .app { min-height: 100dvh; display: flex; flex-direction: column; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); max-width: 560px; margin: 0 auto; }
+  .topbar { display: flex; justify-content: space-between; align-items: center; font-weight: 800; min-height: 36px; }
+  .brand { font-weight: 900; } .brand span { color: var(--accent); }
+  .score-chip { background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; }
+  .center { flex: 1; display: flex; flex-direction: column; justify-content: center; text-align: center; gap: 14px; }
+  .center.top { justify-content: flex-start; }
+  .form { display: flex; flex-direction: column; gap: 12px; }
+  .form input { font-size: 1.4rem; text-align: center; padding: .8em; font-weight: 800; }
+  .form button { font-size: 1.2rem; padding: .9em; }
+  .emoji { font-size: 4.5rem; line-height: 1; }
+  .q { font-size: 1.35rem; font-weight: 800; margin: 10px 0 14px; text-align: center; }
+  .count { text-align: center; font-weight: 900; font-size: 1.1rem; color: var(--muted); }
+  .answers { flex: 1; display: grid; grid-template-rows: repeat(var(--n), 1fr); gap: 12px; min-height: 52vh; }
+  .ans { background: var(--c); color: #fff; font-size: 1.25rem; text-align: left; display: flex; align-items: center; gap: 12px;
+         padding: 14px 16px; border-radius: 16px; }
+  .ans.chosen { outline: 4px solid #fff; }
+  .ans.faded { opacity: .3; }
+  .result { border-radius: 20px; padding: 28px 20px; }
+  .result.good { background: linear-gradient(160deg, #22c58b, #138a60); }
+  .result.bad { background: linear-gradient(160deg, #ff5470, #b3263f); }
+  .result.none { background: var(--card); }
+  .result h1 { font-size: 2.2rem; }
+  .points { font-size: 1.6rem; font-weight: 900; }
+  .rank-big { font-size: 5rem; font-weight: 900; line-height: 1; }
+  .banner { background: #5a2b45; color: #fff; text-align: center; font-weight: 700; border-radius: 10px; padding: 8px; margin-top: 8px; }
+  .dots::after { content: ""; animation: dots 1.4s steps(4) infinite; }
+  @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">Quiz<span>Room</span></div>
+    <div id="scoreChip" class="score-chip hidden"></div>
+  </div>
+  <div id="banner" class="banner hidden">Reconnecting<span class="dots"></span></div>
+  <div id="view" class="center"></div>
+</div>
+
+<script>
+let pin = (new URLSearchParams(location.search).get('pin') || '').replace(/\D/g, '').slice(0, 6);
+let peer = null, conn = null, pid = null, state = null, tick = null, deadline = 0;
+let phase = 'pin';          // pin | connecting | name | live
+let gameTitle = '', retryTimer = null, openTimer = null, sending = false;
+
+const store = { get: k => { try { return localStorage.getItem(k); } catch { return null; } },
+                set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+                del: k => { try { localStorage.removeItem(k); } catch {} } };
+const ordinal = n => n + (['th','st','nd','rd'][(n % 100 - 20) % 10] || ['th','st','nd','rd'][n % 100] || 'th');
+const view = () => $('#view');
+const banner = on => $('#banner').classList.toggle('hidden', !on);
+
+/* ---------------- screens ---------------- */
+function pinScreen(err = '') {
+  phase = 'pin'; banner(false); closeConn();
+  $('#scoreChip').classList.add('hidden');
+  view().className = 'center';
+  view().innerHTML = `<h2>Join a game</h2>
+    <form class="form" id="pinForm">
+      <input id="pinIn" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="Game PIN" value="${esc(pin)}">
+      <button>Enter</button><div class="error">${esc(err)}</div>
+    </form>`;
+  $('#pinForm').onsubmit = e => {
+    e.preventDefault();
+    pin = $('#pinIn').value.replace(/\D/g, '');
+    if (pin.length !== 6) return pinScreen('The PIN has 6 digits');
+    history.replaceState(null, '', '?pin=' + pin);
+    pid = store.get('qr-pid-' + pin);
+    connect();
+  };
+}
+function connectingScreen() {
+  view().className = 'center';
+  view().innerHTML = `<div class="emoji">📡</div><h2>Finding game ${esc(pin)}<span class="dots"></span></h2>`;
+}
+function nameScreen(err = '') {
+  phase = 'name';
+  view().className = 'center';
+  view().innerHTML = `<div class="muted">You're joining</div><h2>${esc(gameTitle)}</h2>
+    <form class="form" id="nameForm">
+      <input id="nameIn" maxlength="20" autocomplete="nickname" placeholder="Your nickname" value="${esc(store.get('qr-name') || '')}">
+      <button id="nameBtn">Let's go!</button><div class="error" id="nameErr">${esc(err)}</div>
+    </form>`;
+  $('#nameForm').onsubmit = e => {
+    e.preventDefault();
+    const name = $('#nameIn').value.trim();
+    if (!name) return ($('#nameErr').textContent = 'Enter a nickname');
+    store.set('qr-name', name);
+    $('#nameBtn').disabled = true;
+    send({ t: 'join', name });
+  };
+}
+
+/* ---------------- networking ---------------- */
+function send(msg) { if (conn && conn.open) conn.send(msg); else scheduleRetry(); }
+function closeConn() { clearTimeout(retryTimer); clearTimeout(openTimer); if (conn) { conn.removeAllListeners(); conn.close(); conn = null; } }
+
+function connect() {
+  closeConn();
+  if (phase !== 'live') { phase = 'connecting'; connectingScreen(); }
+  if (!peer || peer.destroyed) {
+    peer = new Peer(PEER_OPTS);
+    peer.on('open', openConn);
+    peer.on('disconnected', () => setTimeout(() => peer && !peer.destroyed && peer.reconnect(), 1000));
+    peer.on('error', err => {
+      if (err.type === 'peer-unavailable') {
+        // host is gone (or reloading). Players already in a game keep retrying.
+        if (pid) return scheduleRetry();
+        return pinScreen('No game found with that PIN');
+      }
+      console.warn(err);
+      scheduleRetry();
+    });
+  } else if (peer.open) openConn();
+}
+function openConn() {
+  closeConn();
+  conn = peer.connect(PEER_PREFIX + pin, { reliable: true });
+  openTimer = setTimeout(() => { if (!conn || !conn.open) scheduleRetry(); }, 12000);
+  conn.on('open', () => {
+    clearTimeout(openTimer); banner(false);
+    send(pid ? { t: 'join', pid } : { t: 'hello' });
+  });
+  conn.on('data', onMessage);
+  conn.on('close', () => scheduleRetry());
+  conn.on('error', () => scheduleRetry());
+}
+let retries = 0;
+function scheduleRetry() {
+  if (phase === 'pin' || (state && state.state === 'ended')) return;
+  clearTimeout(retryTimer);
+  if (phase === 'live') banner(true);
+  if (++retries > 40) return pinScreen("Lost connection to the game. Check the PIN and try again.");
+  if (phase === 'connecting' && !pid && retries > 3) return pinScreen("Couldn't reach the game. Check the PIN, or try another network.");
+  retryTimer = setTimeout(() => { if (!peer || peer.destroyed) connect(); else if (peer.open) openConn(); else peer.reconnect(); }, 2000);
+}
+
+function onMessage(msg) {
+  retries = 0;
+  if (msg.t === 'info') { gameTitle = msg.title; if (phase !== 'live') nameScreen(); return; }
+  if (msg.t === 'joined') { pid = msg.pid; store.set('qr-pid-' + pin, pid); return; }
+  if (msg.t === 'error') {
+    if (msg.code === 'unknown') { pid = null; store.del('qr-pid-' + pin); phase = 'connecting'; return send({ t: 'hello' }); }
+    if (phase === 'name') { nameScreen(msg.msg); return; }
+    return toast(msg.msg);
+  }
+  if (msg.t === 'state') { phase = 'live'; render(msg); }
+}
+
+function answer(choice) {
+  if (sending || !state || state.state !== 'question' || state.answered) return;
+  sending = true;
+  document.querySelectorAll('.ans').forEach((b, j) => { b.disabled = true; b.classList.toggle('chosen', j === choice); b.classList.toggle('faded', j !== choice); });
+  if (navigator.vibrate) navigator.vibrate(30);
+  send({ t: 'answer', choice });
+  setTimeout(() => sending = false, 800);
+}
+
+/* ---------------- rendering ---------------- */
+function render(v) {
+  const prevKey = state && state.state + state.qIndex;
+  state = v;
+  clearInterval(tick);
+  const chip = $('#scoreChip');
+  chip.classList.toggle('hidden', v.state === 'lobby');
+  chip.textContent = `${v.name} · ${v.score.toLocaleString()} pts`;
+  const el = view();
+  el.className = 'center';
+
+  if (v.state === 'lobby') {
+    el.innerHTML = `<div class="emoji">🎉</div><h1>You're in, ${esc(v.name)}!</h1>
+      <p class="muted">See your name on the big screen?<br>Waiting for the host to start<span class="dots"></span></p>`;
+  }
+  else if (v.state === 'question') {
+    if (v.answered) {
+      el.innerHTML = `<div class="emoji">⏳</div><h2>Answer locked in!</h2>
+        <p class="muted">Waiting for everyone else<span class="dots"></span></p>`;
+      return;
+    }
+    deadline = Date.now() + v.remaining;
+    el.className = 'center top';
+    if (prevKey !== v.state + v.qIndex || !$('.answers')) {
+      el.innerHTML = `<div class="count">Question ${v.qIndex + 1}/${v.total} · <span id="secs"></span>s</div>
+        <div class="q">${esc(v.question.text)}</div>
+        <div class="answers" style="--n:${v.question.options.length}">
+          ${v.question.options.map((o, j) => `<button class="ans opt-${j}" data-j="${j}"><span class="letter">${LETTERS[j]}</span><span>${esc(o)}</span></button>`).join('')}
+        </div>`;
+      el.querySelectorAll('.ans').forEach(b => b.onclick = () => answer(+b.dataset.j));
+    }
+    const upd = () => { const s = $('#secs'); if (s) s.textContent = Math.max(0, Math.ceil((deadline - Date.now()) / 1000)); };
+    upd(); tick = setInterval(upd, 250);
+  }
+  else if (v.state === 'reveal' || v.state === 'leaderboard') {
+    const r = v.result;
+    const cls = !r.answered ? 'none' : r.correct ? 'good' : 'bad';
+    const head = !r.answered ? "⏰ Time's up!" : r.correct ? '✅ Correct!' : '❌ Not quite';
+    el.innerHTML = `<div class="result ${cls} pop">
+        <h1>${head}</h1>
+        ${r.correct ? `<div class="points">+${r.points.toLocaleString()}</div>` : `<div>The answer was <b>${esc(r.correctText)}</b></div>`}
+        ${v.streak > 1 ? `<div style="margin-top:8px;font-weight:800">🔥 ${v.streak} in a row</div>` : ''}
+      </div>
+      <div><div class="muted">You're in</div><div class="rank-big">${ordinal(v.rank)}</div>
+      <div class="muted">of ${v.players} · ${v.score.toLocaleString()} pts</div></div>`;
+  }
+  else if (v.state === 'ended') {
+    const medal = ['🥇', '🥈', '🥉'][v.rank - 1] || '🎯';
+    el.innerHTML = `<div class="emoji pop">${medal}</div><h2>Game over!</h2>
+      <div class="rank-big">${ordinal(v.rank)}</div>
+      <div class="muted">of ${v.players} players · ${v.score.toLocaleString()} pts</div>
+      <p class="muted">Thanks for playing, ${esc(v.name)}!</p>`;
+    store.del('qr-pid-' + pin);
+    banner(false);
+  }
+}
+
+/* ---------------- boot ---------------- */
+if (pin.length === 6) { pid = store.get('qr-pid-' + pin); connect(); } else pinScreen();
+</script>
+</body>
+</html>
