@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>QuizRoom · Host</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=3">
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
-<script src="common.js"></script>
+<script src="common.js?v=3"></script>
 <style>
   .page { max-width: 1100px; margin: 0 auto; padding: 28px 24px 60px; }
   header.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 26px; flex-wrap: wrap; }
@@ -321,6 +321,14 @@ async function startHosting() {
   cryptoKey = await Box.key(G.key);
   stopBrokers();
   const room = G.pin;
+  // If no relay answers, say so instead of spinning forever (it keeps retrying).
+  setTimeout(() => {
+    if (seq !== startSeq || roomReady || !G) return;
+    $('#stageMain').innerHTML = `<div class="connecting"><h2>Can't reach the game relays yet…</h2>
+      <p class="muted">Still trying. If this doesn't clear up in a few seconds, this network is probably blocking them
+      (some office and school Wi-Fi does). Try another network, such as your phone's hotspot.</p></div>`;
+    $('#controls').innerHTML = '<button class="big ghost" data-a="home">Cancel</button>';
+  }, 12000);
   for (const url of BROKERS) {
     const client = MqttLib.connect(url, { clientId: 'qrh_' + uid().slice(0, 12), clean: true, reconnectPeriod: 4000, connectTimeout: 10000, keepalive: 30 });
     const b = { url, client };
